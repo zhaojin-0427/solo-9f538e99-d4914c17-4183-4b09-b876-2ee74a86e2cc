@@ -367,7 +367,8 @@ def main() -> int:
                   pc == 200 and "测量台校准页" in page_text
                   and "/api/corrections" in page_text
                   and "/api/table/download" in page_text
-                  and "setMode('fixed')" in page_text and "setMode('legacy')" in page_text,
+                  and "setMode('fixed'" in page_text and "setMode('legacy'" in page_text
+                  and "recoverTail()" in page_text,
                   f"http={pc} page_bytes={len(page_bytes)}")
 
         if args.reset:

@@ -71,6 +71,30 @@ write(3, "CALBLK01\350\3\0\0\1...BAD-A...", 4096) = 4096
 读回显示 block 1000/2000 前缀字节与样表逐字节相同，三笔载荷位于
 偏移 `67108864 / 67112960 / 67117056` 的尾部 4 KiB 槽位。
 
+## 断电恢复（journal 容错）
+
+断电时 journal 最后一条可能只写了一部分；旧版下一次追加又没有先补换行，
+于是一笔**已有成功回执的完整记录**被接在残段后面，整行 JSON 解析失败、
+下次启动就读到旧值。修复后的语义（见 `calib/journal.py`）：
+
+- 按字节切行解析，任何残段都不会让服务启动失败；
+- 残段本身不入账（半个记录可能正好是合法 JSON，也会因字段/摘要校验被拒）；
+- 残段行里**完整**的 JSON 对象会被提取出来，只有其覆盖块文件存在、长度
+  4096 且 SHA-256 与记录一致时，才按原序号列入网页日志；
+- 同块仍以最大 seq / 最后一条记录为准，读回最后一笔已确认的更正；
+- 新追加日志前若发现文件尾不是换行，先补一个换行，让新记录成为独立行；
+- 恢复全程只读 journal、只追加，不截断不重写，也不复制第二份 64 MiB 表，
+  因此恢复中再次断电后重启仍能找回全部已确认更正，且可重复执行。
+
+回归测试（纯标准库，含随仓 64 MiB 样表的磁盘峰值核对）：
+
+```bash
+python3 tests/test_powerloss.py
+```
+
+`/api/status.corrections.journal` 会报告 `entries / valid_entries /
+dropped_entries / embedded_records_recovered`，便于运维核对恢复情况。
+
 ## 架构与语义
 
 ```
@@ -145,6 +169,7 @@ curl -o fixed.bin "localhost:8080/api/table/download?view=fixed"
 calib/            Flask 应用（config/tablefmt/legacy/store/app/views/templates）
 tools/            make_sample.py、readback_check.py、legacy_writer_cli.py、
                   strace_repro.sh、measure_disk.py、run_drill.sh
+tests/            断电恢复回归测试（test_powerloss.py，纯标准库）
 drill/drill.py    端到端演练（44 项断言，纯标准库）
 evidence/         真实运行证据：strace 日志/摘录、读回报告、drill-result.json、
                   disk-peak.json、compose 渲染配置、演练转录

@@ -4,9 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import json
 import os
-from pathlib import Path
 from typing import Any
 
 from flask import (
@@ -307,15 +305,7 @@ def table_meta():
 @bp.get("/api/journal")
 def journal():
     limit = min(int(request.args.get("limit", "50")), 500)
-    path: Path = store().journal_path
-    records: list[dict[str, Any]] = []
-    if path.exists():
-        lines = path.read_text(encoding="utf-8").splitlines()
-        for line in lines[-limit:]:
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = store().journal_records(limit)
     return jsonify({"ok": True, "count": len(records), "records": records})
 
 

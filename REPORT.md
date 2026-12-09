@@ -238,7 +238,60 @@ gunicorn gthread 命令在本机启动服务并跑通两轮演练；(c) 用解�
   浏览器内点击 UI（页面 HTML/JS 已随服务返回且关键函数/控件经脚本断言，
   但未跑无头浏览器）；多 worker/多副本部署（当前设计与 Compose 固定单 worker）。
 
-## 9. 待补项 / 建议
+## 9. 断电恢复修复（journal 容错解析）
+
+### 故障根因
+
+`overlay/journal.jsonl` 以 `json.dumps(..., ensure_ascii=False) + "\n"` 追加。断电
+可能让最后一条只写下一部分；下一次追加没有先补换行，一笔**已有成功回执的
+完整记录**于是直接接在残段后面。旧实现逐行 `json.loads`，这一行整行失败被
+`continue` 跳过 ⇒ 该更正既不在内存覆盖索引里，也不在网页日志里 ⇒ 重启后
+读到旧值。另外，残段若截在 UTF-8 多字节字符（例如标签里的一个汉字）中间，
+旧的文本模式读取会直接抛 `UnicodeDecodeError`，服务起不来。
+
+### 修复
+
+新增 `calib/journal.py`，按字节切行、按行容错：
+
+| 情况 | 行为 |
+|---|---|
+| 正常完整行 | 字段校验 + 覆盖块长度/SHA-256 核对 → 入账 |
+| 纯残段 | 不抛出、不入账；原卷可正常启动 |
+| 残段 + 完整记录（旧版拼接） | 从残段行提取完整 JSON 对象，核对摘要无误 → **按原序号入账**，并标记 `recovered_from_torn_line` |
+| 残段截在汉字中间 | `errors="replace"` 解码扫描，不崩溃；残段不入账 |
+| 残段里截出的对象摘要不符/文件缺失 | 不入账 |
+
+`Store._rebuild_from_journal()`、`recover_legacy_tail()` 的“已恢复槽位”集合、
+`/api/journal` 统一改用该解析器；同块仍以最后一条记录（最大 seq）为准。
+`_append_journal_locked()` 在新记录前检查文件尾，若不是换行先补一个，避免
+再次产生“完整记录接残段”。
+
+恢复全程**只读** journal、只追加、不截断不重写、不复制第二份 64 MiB 表：
+恢复中再次断电，重启后仍能找回此前所有已确认更正；重复执行幂等（已恢复
+`tail_offset` 不重复入账）。`/api/status.corrections.journal` 暴露
+`entries / valid_entries / dropped_entries / embedded_records_recovered`。
+
+### 实测
+
+`python3 tests/test_powerloss.py`（纯标准库，使用真实 `Store` 磁盘路径）：
+
+```
+42/42 通过
+残段/半汉字截断：启动正常、残段不入账
+残段+完整记录：按原序号入账，同块最后一笔生效（block1000=B3）
+摘要不符：拒绝入账
+恢复中再断电：先前已确认的两笔重启后仍找回，写一半的第 3 笔不入账，
+  再次恢复只补第 3 槽，三笔按原序列入日志，重复恢复 0 笔
+恢复后新确认的更正：重启后块读回与网页日志均可见
+64 MiB 样表下恢复期间新增实占：32768 B = 0.031 MiB（≤ 1 MiB）
+```
+
+另用真实 gunicorn 服务在“残段+拼接+新提交”的原卷上重启两轮验证：
+`/api/journal` 按序列出 seq 1..6、`/api/blocks` 各块 `commit_seq` 正确、
+`embedded_records_recovered=1`、重跑 `/api/repair/recover-legacy` 返回 0 笔。
+原 44 项演练在本机用修复后代码重跑仍 **44/44 通过**，磁盘峰值 64.047 MiB。
+
+## 10. 待补项 / 建议
 
 1. **在 Docker 主机执行 `docker compose up --build` + `bash tools/run_drill.sh`**
    完成容器内终验，并把容器内 `evidence/drill-result.json` 归档；这是唯一未在

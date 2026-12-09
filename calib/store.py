@@ -10,6 +10,9 @@
 - ``overlay/blocks/<seq>-b<block>.bin``：修复模式每笔已确认更正的 4 KiB
   不可变载荷；同一 block 以 journal 中最大 seq 的记录为准（最后一笔已确认）。
 - ``overlay/journal.jsonl``：只增审计日志（提交、尾部恢复均落账）。
+  日志解析按字节容错（见 :mod:`calib.journal`）：残段不入账，接在残段后的
+  完整记录只要覆盖块摘要相符就按原序号入账。恢复过程只读日志，因此恢复中
+  再断电不会丢失任何已确认更正。
 - ``state.json``：当前模式、提交序号、旧模式错写计数（原子替换）。
 
 逻辑上存在三张“表视图”，但物理上只有一份 64 MiB 数据 + 若干 4 KiB 块：
@@ -34,6 +37,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import tablefmt
+from .journal import parse_journal_file
 from .config import (
     BLOCK_SIZE,
     DISK_BUDGET_BYTES,
@@ -102,6 +106,7 @@ class Store:
         self.seq: int = 0
         self.legacy_count: int = 0
         self.overrides: dict[int, dict[str, Any]] = {}
+        self.journal_repairs: dict[str, Any] = {}
         self.started_at = _utc_now()
 
         self._load_state()
@@ -151,27 +156,49 @@ class Store:
         os.replace(tmp, self.state_path)
         _fsync_dir(self.data_dir)
 
+    def _load_journal_entries(self) -> list:
+        """读取 journal 并核对每条记录引用的覆盖块；损坏/不符的记录不入账。
+
+        返回的记录按文件顺序排列（同一行残段里提取出的多条也保持出现顺序），
+        供重放“同块最后一笔生效”。
+        """
+        entries = parse_journal_file(self.journal_path)
+        valid = []
+        tail_recovered = 0
+        for entry in entries:
+            rec = entry.record
+            fpath = self.data_dir / rec["file"]
+            try:
+                payload = fpath.read_bytes()
+            except OSError:
+                continue
+            if len(payload) != BLOCK_SIZE or hashlib.sha256(payload).hexdigest() != rec["sha256"]:
+                # 残段行里截出来的“记录”若摘要对不上，说明它并非一笔完整的
+                # 已确认记录（例如残段恰好是另一条记录的前缀时的误命中）。
+                continue
+            if entry.embedded:
+                tail_recovered += 1
+            rec["recovered_from_torn_line"] = bool(entry.embedded)
+            valid.append(rec)
+        self.journal_repairs = {
+            "entries": len(entries),
+            "valid_entries": len(valid),
+            "dropped_entries": len(entries) - len(valid),
+            # 旧版把完整记录接在残段后被整行丢弃；这些已按原序号重新列入网页日志。
+            "embedded_records_recovered": tail_recovered,
+        }
+        return valid
+
     def _rebuild_from_journal(self) -> None:
         """journal 是更正事实来源；重放以重建同块“最后一笔生效”索引。"""
-        if not self.journal_path.exists():
-            return
-        with open(self.journal_path, "r", encoding="utf-8") as j:
-            for line in j:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if rec.get("kind") != "correction":
-                    continue
-                block = int(rec["block"])
-                seq = int(rec["seq"])
-                if seq > self.seq:
-                    self.seq = seq
-                # 顺序重放：后到的同块记录覆盖前者 => 最后一笔已确认生效
-                self.overrides[block] = rec
+        self.overrides.clear()
+        for rec in self._load_journal_entries():
+            block = int(rec["block"])
+            seq = int(rec["seq"])
+            if seq > self.seq:
+                self.seq = seq
+            # 顺序重放：后到的同块记录覆盖前者 => 最后一笔已确认生效
+            self.overrides[block] = rec
 
     def ensure_sample(self) -> str:
         """确保 64 MiB 原始样表存在；已存在（含被旧模式追加过）则保留。"""
@@ -276,13 +303,35 @@ class Store:
         }
         if extra:
             rec.update(extra)
-        with open(self.journal_path, "a", encoding="utf-8") as j:
-            j.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            j.flush()
-            os.fsync(j.fileno())
+        self._append_journal_locked(rec)
         self.overrides[block] = rec  # 同块后写覆盖先写 => 最后一笔已确认生效
         self._write_state_locked()
         return rec
+
+    def _append_journal_locked(self, rec: dict[str, Any]) -> None:
+        """追加一条日志记录，并保证它总是从新的一行开始。
+
+        上次写入若在断电中截断，文件尾可能是一段残段。直接在其后追加会把
+        新记录接到残段上，旧版逐行解析会连这笔完整记录一起丢掉。先补一个
+        换行让新记录成为独立一行；残段行本身保持原样（只增、不改写），
+        由 :mod:`calib.journal` 在启动时判定它不入账。
+        """
+        payload = json.dumps(rec, ensure_ascii=False) + "\n"
+        needs_separator = False
+        try:
+            size = self.journal_path.stat().st_size
+        except OSError:
+            size = 0
+        if size > 0:
+            with open(self.journal_path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                needs_separator = f.read(1) != b"\n"
+        with open(self.journal_path, "a", encoding="utf-8") as j:
+            if needs_separator:
+                j.write("\n")
+            j.write(payload)
+            j.flush()
+            os.fsync(j.fileno())
 
     def commit_correction(
         self, block: int, payload: bytes, source: str = "api"
@@ -305,15 +354,12 @@ class Store:
             slot_count = tail_bytes // BLOCK_SIZE
 
             recovered_offsets: set[int] = set()
-            if self.journal_path.exists():
-                with open(self.journal_path, "r", encoding="utf-8") as j:
-                    for line in j:
-                        try:
-                            old = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if "tail_offset" in old:
-                            recovered_offsets.add(int(old["tail_offset"]))
+            for old in self._load_journal_entries():
+                if "tail_offset" in old:
+                    try:
+                        recovered_offsets.add(int(old["tail_offset"]))
+                    except (TypeError, ValueError):
+                        continue
 
             recovered: list[dict[str, Any]] = []
             invalid: list[dict[str, Any]] = []
@@ -366,13 +412,24 @@ class Store:
                 "recovered": recovered,
                 "invalid_slots": invalid,
                 "override_summary": self.override_summary(),
+                "journal_repairs": self.journal_repairs,
             }
 
     def override_summary(self) -> dict[str, Any]:
         return {str(b): {
             "seq": r["seq"], "tag": r.get("tag", ""),
             "source": r.get("source", ""), "sha256": r["sha256"],
+            "recovered_from_torn_line": bool(r.get("recovered_from_torn_line")),
         } for b, r in sorted(self.overrides.items())}
+
+    def journal_records(self, limit: int = 50) -> list[dict[str, Any]]:
+        """网页日志：返回最近 ``limit`` 条**已入账**的更正记录。
+
+        与内存索引使用同一套容错解析和摘要核对：残段不入账；接在残段后的
+        完整记录按原序号列出，并标记 ``recovered_from_torn_line``。
+        """
+        records = self._load_journal_entries()
+        return records[-limit:] if limit > 0 else records
 
     # ------------------------------------------------------------------ #
     # 读回 / 下载视图
@@ -506,6 +563,7 @@ class Store:
                 "overridden_blocks": sorted(self.overrides.keys()),
                 "last_per_block": self.override_summary(),
                 "legacy_write_count": self.legacy_count,
+                "journal": self.journal_repairs,
             },
             "disk": {**accounting, "volume": volume},
         }
